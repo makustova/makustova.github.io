@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    background: #000;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" aria-hidden="true"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const DOT_DIAMETER = 1.9;
+  const DOT_SATURATION = 0.51;
+  const DOT_VALUE      = 0.3;
+  const HUE_SPEED      = 5;
+  const STEP_X       = 4.0;
+  const STEP_Y       = 11;
+  const AMPLITUDE    = 1.0;
+  const SPEED        = 1.0;
+  const MARGIN       = 0.18;
+  const MAX_DPR      = 2;
+  const STATIC_TIME  = 9.0;
+
+  const WAVES_Y = [
+    { amp: 24, len: 560, angle:  12, speed:  0.30, phase: 0.0 },
+    { amp: 13, len: 310, angle: -24, speed: -0.38, phase: 1.7 },
+    { amp: 21, len: 440, angle:  80, speed:  0.26, phase: 4.1 },
+    { amp:  9, len: 260, angle: 122, speed: -0.46, phase: 2.6 },
+    { amp:  5, len: 160, angle:  38, speed:  0.55, phase: 5.2 },
+  ];
+  const WAVES_X = [
+    { amp: 12, len: 520, angle:  15, speed:  0.24, phase: 0.9 },
+    { amp:  6, len: 260, angle: -50, speed: -0.33, phase: 3.3 },
+  ];
+  const ENVELOPE = { min: 0.5, len: 1100, angle: 35, speed: 0.13, phase: 0.5 };
+  const WARP = { amp: 70, len: 1200, speed: 0.08 };
+
+  const RIPPLE_AMP        = 10;
+  const RIPPLE_WAVELENGTH = 80;
+  const RIPPLE_WIDTH      = 90;
+  const RIPPLE_SPEED      = 200;
+  const RIPPLE_DECAY      = 2.4;
+  const RIPPLE_LIFETIME   = 7;
+  const RIPPLE_MAX        = 8;
+
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const reduceMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  let W = 0, H = 0, dpr = 1, scale = 1;
+  let baseX = null, baseY = null, count = 0;
+  let wy = [], wx = [], env = null, warpK = 0, warpA = 0;
+  const SUB = 4;
+  let K = 0, kernels = [];
+  let image = null, pix = null, cov = null, cw = 0, ch = 0;
+  const LUT = new Uint32Array(256);
+  const HUE_START = Math.random() * 360;
+
+  function hsvToRgb(h, s, v) {
+    const f = (n) => {
+      const k = (n + h / 60) % 6;
+      return v - v * s * Math.max(0, Math.min(k, 4 - k, 1));
+    };
+    return [f(5) * 255, f(3) * 255, f(1) * 255];
+  }
+
+  function updateColor(time) {
+    const hue = (HUE_START + time * HUE_SPEED) % 360;
+    const [cr, cg, cb] = hsvToRgb(hue, DOT_SATURATION, DOT_VALUE);
+    for (let v = 0; v < 256; v++) {
+      const r = Math.round(cr * v / 255);
+      const g = Math.round(cg * v / 255);
+      const b = Math.round(cb * v / 255);
+      LUT[v] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+    }
+  }
+  let rafId = 0, lastNow = 0, t = 0;
+  let ripples = [];
+
+  function prepWave(w) {
+    const k = (2 * Math.PI) / (w.len * scale);
+    const a = (w.angle * Math.PI) / 180;
+    return {
+      amp: w.amp * scale * AMPLITUDE,
+      kx: k * Math.cos(a),
+      ky: k * Math.sin(a),
+      speed: w.speed * SPEED,
+      phase: w.phase,
+    };
+  }
+
+  function buildKernels() {
+    const r = (DOT_DIAMETER * dpr) / 2;
+    K = Math.ceil(r * 2) + 2;
+    kernels = [];
+    const ss = 6;
+    for (let sy = 0; sy < SUB; sy++) {
+      for (let sx = 0; sx < SUB; sx++) {
+        const cx = K / 2 - 0.5 + sx / SUB, cy = K / 2 - 0.5 + sy / SUB;
+        const k = new Uint8Array(K * K);
+        for (let py = 0; py < K; py++) {
+          for (let px = 0; px < K; px++) {
+            let hit = 0;
+            for (let a = 0; a < ss; a++) {
+              for (let b = 0; b < ss; b++) {
+                const dx = px + (b + 0.5) / ss - 0.5 - cx;
+                const dy = py + (a + 0.5) / ss - 0.5 - cy;
+                if (dx * dx + dy * dy <= r * r) hit++;
+              }
+            }
+            k[py * K + px] = Math.round((255 * hit) / (ss * ss));
+          }
+        }
+        kernels.push(k);
+      }
+    }
+  }
+
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    scale = Math.sqrt(W * H) / 1000;
+
+    wy = WAVES_Y.map(prepWave);
+    wx = WAVES_X.map(prepWave);
+    env = prepWave({ amp: 1, ...ENVELOPE });
+    warpK = (2 * Math.PI) / (WARP.len * scale);
+    warpA = WARP.amp * scale;
+
+    const mx = Math.max(W, H) * MARGIN;
+    const x0 = -mx, x1 = W + mx, y0 = -mx, y1 = H + mx;
+    const cols = Math.ceil((x1 - x0) / STEP_X) + 1;
+    const rows = Math.ceil((y1 - y0) / STEP_Y) + 1;
+    count = cols * rows;
+    baseX = new Float32Array(count);
+    baseY = new Float32Array(count);
+    let i = 0;
+    for (let r = 0; r < rows; r++) {
+      const y = y0 + r * STEP_Y;
+      for (let c = 0; c < cols; c++) {
+        baseX[i] = x0 + c * STEP_X;
+        baseY[i] = y;
+        i++;
+      }
+    }
+    cw = canvas.width; ch = canvas.height;
+    image = ctx.createImageData(cw, ch);
+    pix = new Uint32Array(image.data.buffer);
+    cov = new Uint8Array(cw * ch);
+    buildKernels();
+  }
+
+  function draw(time) {
+    updateColor(time);
+    pix.fill(0xff000000);
+    cov.fill(0);
+
+    const ny = wy.length, nx = wx.length;
+    const envMin = ENVELOPE.min, envAmp = 1 - ENVELOPE.min;
+    const wt = time * WARP.speed * SPEED;
+    const half = K / 2 - 0.5;
+
+    const py = new Float32Array(ny), px = new Float32Array(nx);
+    for (let j = 0; j < ny; j++) py[j] = wy[j].phase + wy[j].speed * time;
+    for (let j = 0; j < nx; j++) px[j] = wx[j].phase + wx[j].speed * time;
+    const pe = env.phase + env.speed * time;
+
+    ripples = ripples.filter((r) => time - r.t0 < RIPPLE_LIFETIME);
+    const nr = ripples.length;
+    const rx = new Float32Array(nr), ry = new Float32Array(nr);
+    const rR = new Float32Array(nr), rA = new Float32Array(nr);
+    const band = RIPPLE_WIDTH * 2.5;
+    const rk = (2 * Math.PI) / RIPPLE_WAVELENGTH;
+    const rw2 = 1 / (RIPPLE_WIDTH * RIPPLE_WIDTH);
+    for (let j = 0; j < nr; j++) {
+      const age = Math.max(0, time - ripples[j].t0);
+      rx[j] = ripples[j].x;
+      ry[j] = ripples[j].y;
+      rR[j] = age * RIPPLE_SPEED;
+      rA[j] = RIPPLE_AMP * Math.exp(-age / RIPPLE_DECAY) * Math.min(1, age * 4)
+            / Math.sqrt(1 + rR[j] / 400);
+    }
+
+    for (let i = 0; i < count; i++) {
+      const x = baseX[i], y = baseY[i];
+
+      const u = x + warpA * Math.sin(y * warpK + wt);
+      const v = y + warpA * 0.6 * Math.sin(x * warpK * 0.8 - wt * 1.3 + 1.1);
+
+      let dy = 0;
+      for (let j = 0; j < ny; j++) {
+        const w = wy[j];
+        dy += w.amp * Math.sin(u * w.kx + v * w.ky + py[j]);
+      }
+      const e = envMin + envAmp * (0.5 + 0.5 * Math.sin(u * env.kx + v * env.ky + pe));
+      dy *= e;
+
+      let dx = 0;
+      for (let j = 0; j < nx; j++) {
+        const w = wx[j];
+        dx += w.amp * Math.sin(u * w.kx + v * w.ky + px[j]);
+      }
+
+      let X = x + dx, Y = y + dy;
+      for (let j = 0; j < nr; j++) {
+        const ddx = X - rx[j], ddy = Y - ry[j];
+        const r = Math.sqrt(ddx * ddx + ddy * ddy);
+        const d = r - rR[j];
+        if (d > band || d < -band || r < 0.001) continue;
+        const sh = rA[j] * Math.exp(-d * d * rw2) * Math.sin(d * rk) / r;
+        X += ddx * sh;
+        Y += ddy * sh;
+      }
+
+      const fx = X * dpr - half, fy = Y * dpr - half;
+      let ix = Math.floor(fx), iy = Math.floor(fy);
+      let qx = Math.round((fx - ix) * SUB), qy = Math.round((fy - iy) * SUB);
+      if (qx === SUB) { qx = 0; ix++; }
+      if (qy === SUB) { qy = 0; iy++; }
+      if (ix <= -K || iy <= -K || ix >= cw || iy >= ch) continue;
+      const k = kernels[qy * SUB + qx];
+      for (let ky = 0; ky < K; ky++) {
+        const yy = iy + ky;
+        if (yy < 0 || yy >= ch) continue;
+        const row = yy * cw, krow = ky * K;
+        for (let kx = 0; kx < K; kx++) {
+          const c = k[krow + kx];
+          if (c === 0) continue;
+          const xx = ix + kx;
+          if (xx < 0 || xx >= cw) continue;
+          const p = row + xx;
+          let v = cov[p] + c;
+          if (v > 255) v = 255;
+          cov[p] = v;
+          pix[p] = LUT[v];
+        }
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+  }
+
+  function frame(now) {
+    const dt = lastNow ? Math.min((now - lastNow) / 1000, 0.1) : 0;
+    lastNow = now;
+    t += dt;
+    draw(t);
+    rafId = requestAnimationFrame(frame);
+  }
+
+  function start() {
+    cancelAnimationFrame(rafId);
+    lastNow = 0;
+    if (reduceMotionQuery.matches) {
+      draw(STATIC_TIME);
+    } else {
+      if (t === 0) t = STATIC_TIME;
+      rafId = requestAnimationFrame(frame);
+    }
+  }
+
+  window.addEventListener('pointerdown', (e) => {
+    if (reduceMotionQuery.matches) return;
+    ripples.push({ x: e.clientX, y: e.clientY, t0: t });
+    if (ripples.length > RIPPLE_MAX) ripples.shift();
+  });
+
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { resize(); start(); }, 100);
+  });
+  const onMotionChange = () => start();
+  if (reduceMotionQuery.addEventListener) reduceMotionQuery.addEventListener('change', onMotionChange);
+  else reduceMotionQuery.addListener(onMotionChange);
+
+  resize();
+  start();
+})();
+</script>
+</body>
+</html>
